@@ -1,0 +1,125 @@
+name: cti-platform
+
+x-backend-env: &backend-env
+  env_file: .env
+  environment:
+    MONGO_URI: mongodb://${MONGO_ROOT_USER:-cti}:${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
+    MONGO_DB: ${MONGO_DB:-cti}
+    REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0
+
+x-restart: &restart
+  restart: unless-stopped
+
+# Fixed upstream DNS for services that call the Internet. Without this, containers keep the
+# host's DNS from when they started, and every lookup fails after the host changes network
+# (Wi-Fi/hotspot/VPN). Docker's embedded DNS still resolves service names (mongo, redis).
+x-dns: &dns
+  dns: ["${DNS_PRIMARY:-1.1.1.1}", "${DNS_SECONDARY:-8.8.8.8}"]
+
+services:
+  mongo:
+    image: mongo:7.0   # MongoDB 8.x (tcmalloc-google/rseq) crashes on Linux 6.19-7.0.13, see SERVER-121912
+    <<: *restart
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-cti}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+    volumes:
+      - mongo_data:/data/db
+      - ./ops/backup:/backup
+    networks: [data]
+    # Not published to the host: only reachable on the internal "data" network.
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7.4-alpine
+    <<: *restart
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "--no-auth-warning", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    <<: [*restart, *backend-env, *dns]
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    depends_on:
+      mongo: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [data, web]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health').status==200 else 1)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build: ./backend
+    <<: [*restart, *backend-env, *dns]
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "-Q", "default,collect", "-c", "4", "--loglevel=INFO"]
+    depends_on:
+      mongo: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [data, egress]
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_app inspect ping -d celery@$$HOSTNAME --timeout 10 | grep -q pong"]
+      interval: 60s
+      timeout: 20s
+      retries: 3
+
+  scheduler:
+    build: ./backend
+    <<: [*restart, *backend-env]
+    command: ["celery", "-A", "app.workers.celery_app", "beat", "--loglevel=INFO", "--schedule", "/tmp/celerybeat-schedule"]
+    depends_on:
+      redis: { condition: service_healthy }
+    networks: [data]
+
+  ai-agent:
+    build: ./ai_agent
+    <<: [*restart, *dns]
+    env_file: .env
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    # Least privilege: the agent has NO database credentials. It only consumes
+    # tasks from the "ai" queue and hands JSON results back to the backend.
+    command: ["celery", "-A", "agent.main", "worker", "-Q", "ai", "-c", "2", "--loglevel=INFO"]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      redis: { condition: service_healthy }
+    networks: [data, egress]
+
+  frontend:
+    build: ./frontend
+    <<: *restart
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      backend: { condition: service_healthy }
+    networks: [web]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  data:
+    internal: true      # mongo/redis never reach or are reached from the Internet
+  web: {}
+  egress: {}            # outbound Internet for collectors and the AI agent
+
+volumes:
+  mongo_data:
+  redis_data:

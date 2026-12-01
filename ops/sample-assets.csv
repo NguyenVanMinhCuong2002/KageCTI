@@ -1,0 +1,5 @@
+asset_id,name,hostname,ip,vendor,product,version,os,os_version,environment,criticality,business_impact,exposure,owner,tags
+SRV-WEB-02,Public website,web02.corp.local,10.0.1.11,nginx,nginx,1.24.0,Ubuntu,22.04,production,high,high,internet,web-team,web;public
+SRV-VPN-01,Remote access VPN,vpn01.corp.local,10.0.0.5,fortinet,fortios,7.2.5,FortiOS,7.2.5,production,critical,critical,internet,netops,vpn;edge
+SRV-DB-01,Core database,db01.corp.local,10.0.5.20,postgresql,postgresql,15.4,Red Hat Enterprise Linux,9.2,production,critical,critical,internal,dba-team,db
+SRV-CI-01,CI server,ci01.corp.local,10.0.7.3,jenkins,jenkins,2.426.1,Debian,12,development,medium,medium,internal,devops,ci
